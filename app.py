@@ -16,6 +16,8 @@ import shutil
 from datetime import datetime, timezone
 from flask import Flask, request, jsonify, send_from_directory, Response
 
+from command_validation import validate_command_input
+
 app = Flask(__name__, static_folder='ui', static_url_path='')
 
 BASE_DIR = os.environ.get('DEV_SHELL_DATA_DIR', os.path.dirname(os.path.abspath(__file__)))
@@ -1109,8 +1111,9 @@ def run_script():
             t_metrics = threading.Thread(target=_track_metrics, args=(proc, metrics))
             t_metrics.start()
 
-            _append_execution_line(execution, 'system', f'Starting script execution... (ID: {run_id})')
-            yield f"data: {json.dumps({'type': 'started', 'run_id': run_id, 'content': f'Starting script execution... (ID: {run_id})\n'})}\n\n"
+            start_msg = f'Starting script execution... (ID: {run_id})\n'
+            _append_execution_line(execution, 'system', start_msg.rstrip('\n'))
+            yield f"data: {json.dumps({'type': 'started', 'run_id': run_id, 'content': start_msg})}\n\n"
 
             for line in iter(proc.stdout.readline, ''):
                 if line:
@@ -1159,7 +1162,8 @@ def run_script():
                     duration_seconds=elapsed,
                     error_message='Script aborted by user',
                 )
-                yield f"data: {json.dumps({'type': 'aborted', 'run_id': run_id, 'content': 'Script aborted\n'})}\n\n"
+                aborted_msg = 'Script aborted\n'
+                yield f"data: {json.dumps({'type': 'aborted', 'run_id': run_id, 'content': aborted_msg})}\n\n"
             else:
                 system_mem = psutil.virtual_memory().total / (1024 * 1024)
                 mem_percent = (metrics['mem'] / system_mem * 100) if system_mem > 0 else 0
@@ -1202,7 +1206,8 @@ def run_script():
                     duration_seconds=time.time() - start_time,
                     error_message='Script aborted by user',
                 )
-                yield f"data: {json.dumps({'type': 'aborted', 'run_id': run_id, 'content': 'Script aborted\n'})}\n\n"
+                aborted_msg = 'Script aborted\n'
+                yield f"data: {json.dumps({'type': 'aborted', 'run_id': run_id, 'content': aborted_msg})}\n\n"
             else:
                 _append_execution_line(execution, 'error', '❌ Execution timed out')
                 _finalize_execution(
@@ -1212,7 +1217,8 @@ def run_script():
                     duration_seconds=time.time() - start_time,
                     error_message='Process timed out',
                 )
-                yield f"data: {json.dumps({'type': 'error', 'content': '❌ Execution timed out\n'})}\n\n"
+                timeout_msg = '❌ Execution timed out\n'
+                yield f"data: {json.dumps({'type': 'error', 'content': timeout_msg})}\n\n"
         except Exception as e:
             _append_execution_line(execution, 'error', f'❌ Execution Error: {str(e)}')
             if proc is not None and getattr(proc, 'returncode', None) is not None:
@@ -1265,11 +1271,15 @@ def kill_script():
 
 @app.route('/api/exec', methods=['POST'])
 def exec_command():
-    data = request.json
+    data = request.json or {}
     command = data.get('command', '')
 
-    if not command:
-        return jsonify({'error': 'No command provided'}), 400
+    if not isinstance(command, str):
+        return jsonify({'error': 'Command must be a string', 'success': False}), 400
+
+    valid, error = validate_command_input(command)
+    if not valid:
+        return jsonify({'error': error, 'success': False}), 400
 
     save_command_history(command)
 

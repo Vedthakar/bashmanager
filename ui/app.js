@@ -521,8 +521,114 @@ async function runScript(relPath) {
     }
 }
 
+// Keep in sync with command_validation.py; backend wins.
+const MAX_COMMAND_LENGTH = 8192;
+const OPERATOR_ADJACENT_RE = /(&&|\|\|)\s*(&&|\|\|)/;
+
+function validateCommandInput(command) {
+    if (typeof command !== 'string') {
+        return { valid: false, error: 'Command must be a string' };
+    }
+
+    command = command.replace(/\r/g, '');
+
+    if (!command.trim()) {
+        return { valid: false, error: 'Command cannot be empty' };
+    }
+
+    if (command.length > MAX_COMMAND_LENGTH) {
+        return { valid: false, error: `Command exceeds maximum length of ${MAX_COMMAND_LENGTH} characters` };
+    }
+
+    for (let i = 0; i < command.length; i++) {
+        const code = command.charCodeAt(i);
+        if (code === 0) {
+            return { valid: false, error: 'Command cannot contain null bytes' };
+        }
+        if (code < 32 && command[i] !== '\n' && command[i] !== '\t') {
+            return { valid: false, error: 'Command contains invalid control characters' };
+        }
+    }
+
+    let inSingle = false;
+    let inDouble = false;
+    let escapeNext = false;
+    for (const ch of command) {
+        if (escapeNext) {
+            escapeNext = false;
+            continue;
+        }
+        if (inDouble) {
+            if (ch === '\\') escapeNext = true;
+            else if (ch === '"') inDouble = false;
+            continue;
+        }
+        if (inSingle) {
+            if (ch === "'") inSingle = false;
+            continue;
+        }
+        if (ch === '\\') {
+            escapeNext = true;
+            continue;
+        }
+        if (ch === "'") inSingle = true;
+        else if (ch === '"') inDouble = true;
+    }
+    if (inDouble) {
+        return { valid: false, error: 'Unclosed double quote in command' };
+    }
+    if (inSingle) {
+        return { valid: false, error: 'Unclosed single quote in command' };
+    }
+
+    const normalized = command.trim().replace(/\s+/g, ' ');
+    if (!normalized) {
+        return { valid: false, error: 'Command cannot be empty' };
+    }
+    if (normalized.startsWith('&&') || normalized.startsWith('||')) {
+        return { valid: false, error: 'Command cannot start with && or ||' };
+    }
+    if (OPERATOR_ADJACENT_RE.test(normalized)) {
+        return { valid: false, error: 'Invalid && or || operator chain in command' };
+    }
+    if (normalized.endsWith('&&') || normalized.endsWith('||')) {
+        return { valid: false, error: 'Command cannot end with && or ||' };
+    }
+
+    return { valid: true, error: null };
+}
+
+function runCliCommand(rawCmd) {
+    const cmd = rawCmd.trim();
+    if (!cmd) return false;
+
+    const validation = validateCommandInput(cmd);
+    if (!validation.valid) {
+        const termId = state.activeTerminalId;
+        appendToCli(validation.error, 'stderr', termId);
+        if (typeof DebuggerConsole !== 'undefined') {
+            DebuggerConsole.addEntry('error', validation.error, 'terminal');
+        }
+        return false;
+    }
+
+    execCommand(cmd);
+    return true;
+}
+
 async function execCommand(cmd) {
     if (!cmd.trim()) return;
+
+    const validation = validateCommandInput(cmd);
+    if (!validation.valid) {
+        const termId = state.activeTerminalId;
+        appendToCli(validation.error, 'stderr', termId);
+        if (typeof DebuggerConsole !== 'undefined') {
+            DebuggerConsole.addEntry('error', validation.error, 'terminal');
+        }
+        return;
+    }
+
     const termId = state.activeTerminalId;
 
     state.cmdHistory.push(cmd);
@@ -537,6 +643,21 @@ async function execCommand(cmd) {
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({ command: cmd }),
         });
+
+        if (!res.ok) {
+            const data = await res.json().catch(() => ({}));
+            const message = data.error || `Command rejected (HTTP ${res.status})`;
+            appendToCli(message, 'stderr', termId);
+            if (typeof DebuggerConsole !== 'undefined') {
+                DebuggerConsole.addEntry('error', message, 'terminal');
+            }
+            return;
+        }
+
+        if (!res.body) {
+            appendToCli('Command did not return a stream', 'stderr', termId);
+            return;
+        }
 
         const reader = res.body.getReader();
         const decoder = new TextDecoder();
@@ -2318,9 +2439,7 @@ function bindEvents() {
     const cliInput = document.getElementById('cli-input');
     cliInput.addEventListener('keydown', (e) => {
         if (e.key === 'Enter') {
-            const cmd = cliInput.value.trim();
-            if (cmd) {
-                execCommand(cmd);
+            if (runCliCommand(cliInput.value)) {
                 cliInput.value = '';
             }
         }
@@ -2349,9 +2468,7 @@ function bindEvents() {
 
     // Run Command button
     document.getElementById('btn-run-cmd').addEventListener('click', () => {
-        const cmd = cliInput.value.trim();
-        if (cmd) {
-            execCommand(cmd);
+        if (runCliCommand(cliInput.value)) {
             cliInput.value = '';
         }
     });
